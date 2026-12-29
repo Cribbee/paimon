@@ -463,17 +463,11 @@ public class FileStoreCommitImpl implements FileStoreCommit {
                 CommitChangesProvider compactProvider =
                         compactChangesProvider(changes, materializedBuckets, commitMessages);
                 attempts +=
-                        tryCommit(
+                        tryCommitCompact(
                                 compactProvider,
                                 compactionBaselines,
-                                committable.identifier(),
-                                committable.watermark(),
-                                committable.properties(),
-                                null,
-                                CommitKind.COMPACT,
-                                false,
-                                true,
-                                null);
+                                committable,
+                                Snapshot.Operation.WRITE);
                 if (compactProvider instanceof DiscardingCompactChangesProvider) {
                     committedCompactFiles =
                             ((DiscardingCompactChangesProvider) compactProvider)
@@ -659,7 +653,7 @@ public class FileStoreCommitImpl implements FileStoreCommit {
 
             if (withCompact) {
                 attempts +=
-                        tryCommit(
+                        tryCommitCompact(
                                 dataEvolutionChangesProvider(
                                         new CommitChanges(
                                                 changes.compactTableFiles,
@@ -668,14 +662,10 @@ public class FileStoreCommitImpl implements FileStoreCommit {
                                         CommitKind.COMPACT,
                                         Collections.emptySet()),
                                 compactionBaselines,
-                                committable.identifier(),
-                                committable.watermark(),
-                                committable.properties(),
-                                null,
-                                CommitKind.COMPACT,
-                                false,
-                                true,
-                                null);
+                                committable,
+                                skipOverwrite
+                                        ? Snapshot.Operation.WRITE
+                                        : Snapshot.Operation.OVERWRITE);
                 generatedSnapshot += 1;
             }
         } finally {
@@ -1152,6 +1142,35 @@ public class FileStoreCommitImpl implements FileStoreCommit {
                         Collectors.toMap(
                                 Map.Entry::getKey,
                                 entry -> RowRangeIndex.create(entry.getValue())));
+    }
+
+    private int tryCommitCompact(
+            CommitChangesProvider changesProvider,
+            Map<Pair<BinaryRow, Integer>, Long> compactionBaselines,
+            ManifestCommittable committable,
+            Snapshot.Operation defaultOperation) {
+        // Lookup readers must distinguish an overwrite's compaction from an ordinary
+        // compaction that produced no changelog. Preserve explicit engine operations.
+        Snapshot.Operation previous = operation;
+        if (previous == null
+                && options.changelogProducer() == CoreOptions.ChangelogProducer.LOOKUP) {
+            operation = defaultOperation;
+        }
+        try {
+            return tryCommit(
+                    changesProvider,
+                    compactionBaselines,
+                    committable.identifier(),
+                    committable.watermark(),
+                    committable.properties(),
+                    null,
+                    CommitKind.COMPACT,
+                    false,
+                    true,
+                    null);
+        } finally {
+            operation = previous;
+        }
     }
 
     private int tryCommit(

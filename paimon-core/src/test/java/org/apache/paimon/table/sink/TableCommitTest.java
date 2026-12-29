@@ -1634,6 +1634,44 @@ public class TableCommitTest {
         }
     }
 
+    @ParameterizedTest
+    @CsvSource({"false,,WRITE", "true,,OVERWRITE", "true,MERGE,MERGE"})
+    public void testLookupCompactionOperation(
+            boolean overwrite, Snapshot.Operation explicit, Snapshot.Operation expected)
+            throws Exception {
+        Path path = new Path(tempDir.toString());
+        Schema schema =
+                Schema.newBuilder()
+                        .column("k", DataTypes.INT())
+                        .column("v", DataTypes.INT())
+                        .primaryKey("k")
+                        .option(CoreOptions.BUCKET.key(), "1")
+                        .option(CoreOptions.CHANGELOG_PRODUCER.key(), "lookup")
+                        .build();
+        LocalFileIO io = LocalFileIO.create();
+        FileStoreTable table =
+                FileStoreTableFactory.create(
+                        io, path, new FileSystemSchemaManager(io, path).createTable(schema));
+        BatchWriteBuilder builder = table.newBatchWriteBuilder();
+        if (overwrite) {
+            builder.withOverwrite();
+        }
+        try (IOManagerImpl manager = new IOManagerImpl(tempDir.toString());
+                BatchTableWrite write = builder.newWrite().withIOManager(manager);
+                BatchTableCommit commit = builder.newCommit()) {
+            if (explicit != null) {
+                commit.withOperation(explicit);
+            }
+            write.write(GenericRow.of(1, 10));
+            commit.commit(write.prepareCommit());
+        }
+        Snapshot compact = table.snapshotManager().latestSnapshot();
+        assertThat(compact.commitKind()).isEqualTo(Snapshot.CommitKind.COMPACT);
+        assertThat(compact.operation()).isEqualTo(expected);
+        assertThat(table.snapshotManager().snapshot(compact.id() - 1).operation())
+                .isEqualTo(explicit);
+    }
+
     @Test
     public void testCompactConflictWithUpgrade() throws Exception {
         String path = tempDir.toString();

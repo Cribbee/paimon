@@ -18,20 +18,26 @@
 
 package org.apache.paimon.flink.lookup;
 
+import org.apache.paimon.Changelog;
 import org.apache.paimon.CoreOptions;
 import org.apache.paimon.Snapshot;
 import org.apache.paimon.data.BinaryRow;
+import org.apache.paimon.manifest.FileKind;
 import org.apache.paimon.manifest.ManifestEntry;
 import org.apache.paimon.manifest.ManifestFileMeta;
 import org.apache.paimon.table.BucketMode;
 import org.apache.paimon.table.FileStoreTable;
 import org.apache.paimon.table.source.DataTableStreamScan;
+import org.apache.paimon.table.source.ScanMode;
 import org.apache.paimon.table.source.snapshot.AllDeltaFollowUpScanner;
 import org.apache.paimon.table.source.snapshot.BoundedChecker;
+import org.apache.paimon.table.source.snapshot.ChangelogFollowUpScanner;
 import org.apache.paimon.table.source.snapshot.FollowUpScanner;
 import org.apache.paimon.table.source.snapshot.FullStartingScanner;
 import org.apache.paimon.table.source.snapshot.SnapshotReader;
 import org.apache.paimon.table.source.snapshot.StartingScanner;
+import org.apache.paimon.utils.ExceptionUtils;
+import org.apache.paimon.utils.Filter;
 import org.apache.paimon.utils.SimpleFileReader;
 
 import org.slf4j.Logger;
@@ -39,6 +45,7 @@ import org.slf4j.LoggerFactory;
 
 import javax.annotation.Nullable;
 
+import java.io.FileNotFoundException;
 import java.util.List;
 
 import static org.apache.paimon.CoreOptions.StartupMode;
@@ -143,7 +150,12 @@ public class LookupDataTableScan extends DataTableStreamScan {
     protected FollowUpScanner createFollowUpScanner() {
         switch (lookupScanMode) {
             case CHANGELOG:
-                return super.createFollowUpScanner();
+                FollowUpScanner scanner = super.createFollowUpScanner();
+                if (scanner instanceof ChangelogFollowUpScanner
+                        && options().changelogProducer() == CoreOptions.ChangelogProducer.LOOKUP) {
+                    return new LookupChangelogFollowUpScanner();
+                }
+                return scanner;
             case FILE_MONITOR:
                 return new AllDeltaFollowUpScanner();
             case COMPACT_DELTA_MONITOR:
@@ -151,6 +163,99 @@ public class LookupDataTableScan extends DataTableStreamScan {
             default:
                 throw new UnsupportedOperationException(
                         "Unknown lookup stream scan mode: " + lookupScanMode.name());
+        }
+    }
+
+    private class LookupChangelogFollowUpScanner extends ChangelogFollowUpScanner {
+
+        @Override
+        public boolean shouldScanSnapshot(Snapshot snapshot) {
+            if (super.shouldScanSnapshot(snapshot)) {
+                return true;
+            }
+            if (snapshot.commitKind() != Snapshot.CommitKind.COMPACT
+                    || snapshot.operation() == Snapshot.Operation.WRITE) {
+                return false;
+            }
+            if (snapshot instanceof Changelog) {
+                // A retained changelog may no longer have data manifests.
+                throw new ReopenException();
+            }
+            // Inspect data files without retaining value filters from the previous changelog.
+            snapshotReader.withMode(ScanMode.DELTA);
+            try {
+                ManifestEntry input = findLevelZero(snapshot, FileKind.DELETE, null);
+                return input != null
+                        && (snapshot.operation() == Snapshot.Operation.OVERWRITE
+                                || isOverwriteCompaction(snapshot, input));
+            } catch (FileNotFoundException expired) {
+                throw new ReopenException();
+            } catch (RuntimeException e) {
+                if (ExceptionUtils.findThrowable(e, FileNotFoundException.class).isPresent()) {
+                    throw new ReopenException();
+                }
+                throw e;
+            }
+        }
+
+        private boolean isOverwriteCompaction(Snapshot snapshot, ManifestEntry input)
+                throws FileNotFoundException {
+            // Older writers may not record the operation. Stop at the commit that added
+            // the input file, even when a standalone compactor has no earlier commit.
+            for (long id = snapshot.id() - 1; id >= Snapshot.FIRST_SNAPSHOT_ID; id--) {
+                Snapshot previous = snapshotReader.snapshotManager().tryGetSnapshot(id);
+                if ((previous.commitKind() == Snapshot.CommitKind.APPEND
+                                || previous.commitKind() == Snapshot.CommitKind.OVERWRITE)
+                        && findLevelZero(previous, FileKind.ADD, input) != null) {
+                    return previous.commitKind() == Snapshot.CommitKind.OVERWRITE
+                            && previous.commitUser().equals(snapshot.commitUser())
+                            && previous.commitIdentifier() == snapshot.commitIdentifier();
+                }
+            }
+            throw new ReopenException();
+        }
+
+        @Override
+        public SnapshotReader.Plan scan(Snapshot snapshot, SnapshotReader reader) {
+            if (snapshot.changelogManifestList() != null) {
+                return super.scan(snapshot, reader);
+            }
+
+            // Bootstrap skips level 0, but the overwrite's compaction publishes no changelog.
+            // Apply only the changes to levels visible to the cache.
+            try {
+                return reader.withSnapshot(snapshot)
+                        .withLevelFilter(level -> level > 0)
+                        .readChanges();
+            } finally {
+                reader.withLevelFilter(Filter.alwaysTrue());
+            }
+        }
+
+        @Nullable
+        private ManifestEntry findLevelZero(
+                Snapshot snapshot, FileKind kind, @Nullable ManifestEntry input) {
+            for (ManifestFileMeta manifest :
+                    snapshotReader
+                            .manifestsReader()
+                            .read(snapshot, ScanMode.DELTA)
+                            .filteredManifests) {
+                if ((kind == FileKind.DELETE && manifest.numDeletedFiles() == 0)
+                        || (kind == FileKind.ADD && manifest.numAddedFiles() == 0)
+                        || (manifest.minLevel() != null && manifest.minLevel() > 0)) {
+                    continue;
+                }
+                for (ManifestEntry entry : snapshotReader.readManifest(manifest)) {
+                    if (entry.kind() == kind
+                            && entry.level() == 0
+                            && (scanPartitions == null
+                                    || scanPartitions.contains(entry.partition()))
+                            && (input == null || entry.identifier().equals(input.identifier()))) {
+                        return entry;
+                    }
+                }
+            }
+            return null;
         }
     }
 
